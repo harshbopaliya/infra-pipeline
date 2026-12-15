@@ -55,7 +55,7 @@ def test_static_job_runs_every_gate():
         "python -m tfpolicy",
     ):
         assert needle in text, needle
-    assert any(s.get("uses", "").startswith("bridgecrew/checkov-action") for s in steps("static"))
+    assert any(s.get("uses", "").startswith("bridgecrewio/checkov-action") for s in steps("static"))
 
 
 def test_plan_runs_per_environment_and_is_published():

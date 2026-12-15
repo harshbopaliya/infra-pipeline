@@ -69,7 +69,7 @@ flowchart LR
   (including the GitHub OIDC provider)
 - **Policy engine:** Python 3.11+, `python-hcl2` 8.x, with pytest, ruff and PyYAML as dev extras
 - **CI:** GitHub Actions, `hashicorp/setup-terraform@v3`, tflint v0.55.0, and checkov (3.4.14 for
-  the reports in this repo; CI uses `bridgecrew/checkov-action@v12`)
+  the reports in this repo; CI uses `bridgecrewio/checkov-action@v12`)
 
 ## Project structure
 

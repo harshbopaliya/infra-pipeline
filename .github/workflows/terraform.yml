@@ -74,7 +74,7 @@ jobs:
           tflint --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl" --format compact
 
       - name: checkov
-        uses: bridgecrew/checkov-action@v12
+        uses: bridgecrewio/checkov-action@v12
         with:
           directory: .
           framework: terraform
