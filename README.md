@@ -3,6 +3,12 @@
 A production-style AWS stack, written as reviewed Terraform and shipped only through CI. It runs a
 containerised service behind an ALB, with a Multi-AZ Postgres database, across 3 availability zones.
 
+> **Nothing here has been applied to AWS.** There were no cloud credentials, and Terraform wasn't
+> installed on the build machine (see [Limitations](#limitations)). Everything under *Results* was run
+> locally, and the outputs are in [`reports/`](reports/).
+
+## Overview
+
 - **Network:** a VPC with public, private and data subnet tiers; NAT per AZ, or a single NAT in
   dev; flow logs; NACLs.
 - **App:** an ECS Fargate service behind a public ALB.
@@ -17,28 +23,6 @@ containerised service behind an ALB, with a Multi-AZ Postgres database, across 3
   then prod behind required reviewers. A schedule runs drift detection.
 - **Policy-as-code:** 17 Python rules over the HCL. They need no cloud credentials and no
   terraform binary. They pass on the real modules and fail on a deliberately insecure fixture.
-
-> **Nothing here has been applied to AWS.** There were no cloud credentials, and Terraform wasn't
-> installed on the build machine (see [Limits](#limits)). Everything under *Results* was run
-> locally, and the outputs are in [`reports/`](reports/).
-
-## Layout
-
-```
-bootstrap/              one-time stack: state bucket + CMK, GitHub OIDC provider, plan/apply roles, permissions boundary
-modules/network         VPC, 3×3 subnets, IGW, NAT (per-AZ | single), route tables, S3 endpoint, NACLs, SG chain, flow logs
-modules/app             ALB (+ access-log bucket), target group, listeners, ECS cluster/service/task def, autoscaling
-modules/data            RDS Postgres 16 (Multi-AZ, CMK, managed secret, force_ssl), subnet + parameter group
-modules/iam             ECS execution role + task role (bounded, least privilege)
-modules/github-oidc     OIDC provider, read-only plan role, apply role per environment, workload boundary
-envs/dev, envs/prod     identical main.tf; differ only in terraform.tfvars + backend.tf
-examples/insecure       deliberately insecure fixture: every policy rule must fire on it
-tfpolicy/               policy engine (python-hcl2) + approximate fmt checker
-tests/                  103 tests: rule unit tests, repo compliance, mutation tests, workflow structure, fmt
-.github/                workflows/terraform.yml, CODEOWNERS, PR template, dependabot
-docs/                   architecture · state & locking · delivery & rollback · cost
-reports/                outputs of every validation actually run
-```
 
 ## Architecture
 
@@ -76,6 +60,74 @@ flowchart LR
     RV --> AP[apply prod<br/>saved plan · smoke test]
     C[(cron)] --> DR[drift: plan -detailed-exitcode<br/>→ issue]
 ```
+
+## Tech stack
+
+- **Infrastructure:** Terraform `>= 1.10.0, < 2.0.0` (CI pins 1.10.5) with the `hashicorp/aws`
+  provider `>= 5.80.0, < 6.0.0`
+- **AWS services:** VPC, ALB, ECS Fargate, RDS for PostgreSQL 16, S3, KMS, Secrets Manager, IAM
+  (including the GitHub OIDC provider)
+- **Policy engine:** Python 3.11+, `python-hcl2` 8.x, with pytest, ruff and PyYAML as dev extras
+- **CI:** GitHub Actions, `hashicorp/setup-terraform@v3`, tflint v0.55.0, and checkov (3.4.14 for
+  the reports in this repo; CI uses `bridgecrew/checkov-action@v12`)
+
+## Project structure
+
+```
+bootstrap/              one-time stack: state bucket + CMK, GitHub OIDC provider, plan/apply roles, permissions boundary
+modules/network         VPC, 3×3 subnets, IGW, NAT (per-AZ | single), route tables, S3 endpoint, NACLs, SG chain, flow logs
+modules/app             ALB (+ access-log bucket), target group, listeners, ECS cluster/service/task def, autoscaling
+modules/data            RDS Postgres 16 (Multi-AZ, CMK, managed secret, force_ssl), subnet + parameter group
+modules/iam             ECS execution role + task role (bounded, least privilege)
+modules/github-oidc     OIDC provider, read-only plan role, apply role per environment, workload boundary
+envs/dev, envs/prod     identical main.tf; differ only in terraform.tfvars + backend.tf
+examples/insecure       deliberately insecure fixture: every policy rule must fire on it
+tfpolicy/               policy engine: rules.py (17 rules), hcl.py (python-hcl2), fmtcheck.py (approximate fmt checker), __main__.py (CLI)
+tests/                  103 tests: rule unit tests, repo compliance, mutation tests, workflow structure, fmt
+.github/                workflows/terraform.yml, CODEOWNERS, PR template, dependabot
+.tflint.hcl             tflint config (Terraform plugin, local module calls)
+docs/                   architecture · state & locking · delivery & rollback · cost
+reports/                outputs of every validation actually run
+scripts/run_validations.sh  runs every validation that needs no cloud credentials and writes reports/
+```
+
+## Getting started
+
+Prerequisites: Python 3.11 or newer. Terraform 1.10.x is only needed for the `terraform fmt` and
+`validate` steps; CI uses 1.10.5.
+
+```bash
+pip install -e ".[dev]"
+```
+
+### Deploying to AWS (not done here)
+
+1. Set your account ID, repo and region in `bootstrap/terraform.tfvars`. As an admin, run
+   `terraform apply` in `bootstrap/`, then migrate its state using `backend.tf.example`.
+2. Put the bucket name in `envs/*/backend.tf` and the account IDs in `envs/*/terraform.tfvars`.
+   Set a real ACM certificate for prod.
+3. In GitHub, create the repository variable `AWS_PLAN_ROLE_ARN`. Create Environments `dev` and
+   `prod`, each with its own `AWS_APPLY_ROLE_ARN`; give `prod` required reviewers and a `main`-only
+   branch rule. Then protect `main` (see
+   [`docs/delivery-and-rollback.md`](docs/delivery-and-rollback.md)).
+4. Commit `.terraform.lock.hcl` from a first `terraform init` in each root.
+
+## Testing
+
+```bash
+pytest                                   # 103 tests, no credentials
+python -m tfpolicy                       # bootstrap/ modules/ envs/ → 0 findings
+python -m tfpolicy examples/insecure     # 26 findings, exit 1
+python -m tfpolicy.fmtcheck bootstrap modules envs
+CHECKOV=checkov bash scripts/run_validations.sh   # regenerates reports/
+
+# with terraform 1.10.x installed (what CI does):
+terraform fmt -check -recursive
+for d in bootstrap envs/dev envs/prod modules/*; do terraform -chdir=$d init -backend=false && terraform -chdir=$d validate; done
+```
+
+The CI job `static` in `.github/workflows/terraform.yml` runs `terraform fmt`, `validate`, tflint,
+checkov and the policy tests on every PR.
 
 ## Results
 
@@ -186,33 +238,6 @@ resources per environment); 43 variables with `validation` blocks.
   it has no notion of "only the ALB may be internet-facing". The 17 rules here encode *this* repo's
   standards, run in milliseconds, and are tested both ways.
 
-## Run it
-
-```bash
-pip install -e ".[dev]"
-pytest                                   # 103 tests, no credentials
-python -m tfpolicy                       # bootstrap/ modules/ envs/ → 0 findings
-python -m tfpolicy examples/insecure     # 26 findings, exit 1
-python -m tfpolicy.fmtcheck bootstrap modules envs
-CHECKOV=checkov bash scripts/run_validations.sh   # regenerates reports/
-
-# with terraform 1.10.x installed (what CI does):
-terraform fmt -check -recursive
-for d in bootstrap envs/dev envs/prod modules/*; do terraform -chdir=$d init -backend=false && terraform -chdir=$d validate; done
-```
-
-To stand it up for real (not done here):
-
-1. Set your account ID, repo and region in `bootstrap/terraform.tfvars`. As an admin, run
-   `terraform apply` in `bootstrap/`, then migrate its state using `backend.tf.example`.
-2. Put the bucket name in `envs/*/backend.tf` and the account IDs in `envs/*/terraform.tfvars`.
-   Set a real ACM certificate for prod.
-3. In GitHub, create the repository variable `AWS_PLAN_ROLE_ARN`. Create Environments `dev` and
-   `prod`, each with its own `AWS_APPLY_ROLE_ARN`; give `prod` required reviewers and a `main`-only
-   branch rule. Then protect `main` (see
-   [`docs/delivery-and-rollback.md`](docs/delivery-and-rollback.md)).
-4. Commit `.terraform.lock.hcl` from a first `terraform init` in each root.
-
 ## Docs
 
 - [Architecture, SG/NACL design, IAM model](docs/architecture.md)
@@ -222,7 +247,7 @@ To stand it up for real (not done here):
   for prod. The big items are 3 NAT gateways (about $99) and Multi-AZ RDS, which doubles the
   instance cost.
 
-## Limits
+## Limitations
 
 - **No apply, no plan, no `terraform validate` was run.** There were no AWS credentials, and the
   terraform binary wasn't installed. Docker Desktop wasn't running, so the pinned
@@ -239,7 +264,7 @@ To stand it up for real (not done here):
   tags, not commit SHAs. SHA pinning plus Dependabot is the stricter option.
 - **`.terraform.lock.hcl` is not committed.** It can only be generated by `terraform init`. Without
   it, `init` in the apply job could select a newer provider than the plan used within `~> 5.80`.
-  Committing it is step 4 above.
+  Committing it is step 4 under *Deploying to AWS*.
 - **The AWS provider is pinned to 5.x** (`~> 5.80`). The 6.x line changes some arguments
   (for example `aws_region.name` → `region`), and a migration would be its own PR.
 - **One AWS account for both environments** (placeholder `111111111111`). IAM and state
