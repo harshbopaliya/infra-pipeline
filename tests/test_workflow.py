@@ -50,7 +50,7 @@ def test_static_job_runs_every_gate():
         "terraform fmt -check",
         "validate",
         "init -backend=false",
-        "tflint --recursive",
+        "tflint --chdir",
         "pytest",
         "python -m tfpolicy",
     ):
