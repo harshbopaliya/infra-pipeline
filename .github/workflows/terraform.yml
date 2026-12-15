@@ -70,8 +70,12 @@ jobs:
 
       - name: tflint
         run: |
+          set -euo pipefail
           tflint --init --config "$GITHUB_WORKSPACE/.tflint.hcl"
-          tflint --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl" --format compact
+          # Same roots as validate; examples/ is deliberately insecure demo code and is not linted.
+          for dir in bootstrap envs/dev envs/prod modules/*; do
+            tflint --chdir="$dir" --config "$GITHUB_WORKSPACE/.tflint.hcl" --format compact
+          done
 
       - name: checkov
         uses: bridgecrewio/checkov-action@v12
