@@ -1,0 +1,9 @@
+# Every infrastructure change needs a platform review; prod config and the pipeline itself need
+# security as well. Enforced via branch protection ("Require review from Code Owners").
+*                                 @example-org/platform
+/envs/prod/                       @example-org/platform @example-org/security
+/bootstrap/                       @example-org/platform @example-org/security
+/modules/github-oidc/             @example-org/platform @example-org/security
+/modules/iam/                     @example-org/platform @example-org/security
+/.github/                         @example-org/platform @example-org/security
+/tfpolicy/                        @example-org/platform @example-org/security

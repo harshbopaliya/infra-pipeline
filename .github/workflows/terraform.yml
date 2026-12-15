@@ -1,0 +1,349 @@
+name: terraform
+
+# PR            -> static checks + plan for every environment, plan posted to the PR and uploaded
+# push to main  -> static checks + plan -> apply dev from that saved plan -> (reviewers) -> apply prod
+# schedule      -> drift detection: plan -detailed-exitcode against every environment, issue on drift
+#
+# AWS access is OIDC only (no stored keys). Roles come from bootstrap/:
+#   vars.AWS_PLAN_ROLE_ARN   repository variable, read-only role (PRs, main, schedule)
+#   vars.AWS_APPLY_ROLE_ARN  set separately on the GitHub Environments "dev" and "prod"; each
+#                            role only trusts tokens whose subject is that environment
+
+on:
+  pull_request:
+    paths: ["bootstrap/**", "modules/**", "envs/**", "tfpolicy/**", "tests/**", ".github/workflows/terraform.yml", ".tflint.hcl"]
+  push:
+    branches: [main]
+    paths: ["modules/**", "envs/**", ".github/workflows/terraform.yml"]
+  schedule:
+    - cron: "17 6 * * 1-5" # drift check, weekday mornings UTC
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+# One run per PR (new pushes cancel the old run). Main runs queue and are never cancelled
+# mid-apply. Drift has its own group so a scheduled run can never displace a pending deploy.
+concurrency:
+  group: terraform-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || github.event_name == 'push' && 'main' || 'drift' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TF_VERSION: "1.10.5"
+  TFLINT_VERSION: "v0.55.0"
+  AWS_REGION: us-east-1
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  static:
+    name: fmt / validate / tflint / checkov / policy tests
+    if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      - name: terraform validate (every root and module, no backend, no credentials)
+        run: |
+          set -euo pipefail
+          for dir in bootstrap envs/dev envs/prod modules/*; do
+            echo "::group::$dir"
+            terraform -chdir="$dir" init -backend=false -input=false >/dev/null
+            terraform -chdir="$dir" validate -no-color
+            echo "::endgroup::"
+          done
+
+      - uses: terraform-linters/setup-tflint@v4
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+
+      - name: tflint
+        run: |
+          tflint --init --config "$GITHUB_WORKSPACE/.tflint.hcl"
+          tflint --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl" --format compact
+
+      - name: checkov
+        uses: bridgecrew/checkov-action@v12
+        with:
+          directory: .
+          framework: terraform
+          skip_path: examples
+          quiet: true
+          compact: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: policy-as-code tests
+        run: |
+          pip install -e ".[dev]"
+          ruff check .
+          pytest -q
+          python -m tfpolicy bootstrap modules envs
+
+  plan:
+    name: plan (${{ matrix.env }})
+    needs: static
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [dev, prod]
+    permissions:
+      contents: read
+      id-token: write # OIDC token for AWS
+      pull-requests: write # plan comment
+    defaults:
+      run:
+        working-directory: envs/${{ matrix.env }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          role-session-name: gh-plan-${{ matrix.env }}-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: init
+        run: terraform init -input=false
+
+      - name: plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -input=false -lock-timeout=5m -detailed-exitcode -out=tfplan
+          code=$?
+          set -e
+          [ "$code" -eq 1 ] && exit 1
+          echo "changes=$([ "$code" -eq 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          terraform show -no-color tfplan > plan.txt
+          {
+            echo "## Plan: ${{ matrix.env }}"
+            echo '```'
+            grep -E '^(Plan:|No changes)' plan.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The exact binary plan that apply will execute. Tied to the commit SHA.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ matrix.env }}-${{ github.sha }}
+          path: |
+            envs/${{ matrix.env }}/tfplan
+            envs/${{ matrix.env }}/plan.txt
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: comment plan on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        env:
+          PLAN_ENV: ${{ matrix.env }}
+          PLAN_CHANGES: ${{ steps.plan.outputs.changes }}
+        with:
+          script: |
+            const fs = require('fs');
+            const env = process.env.PLAN_ENV;
+            const marker = `<!-- terraform-plan:${env} -->`;
+            let plan = fs.readFileSync(`envs/${env}/plan.txt`, 'utf8');
+            const limit = 60000; // GitHub comments max out at 65536 chars
+            if (plan.length > limit) plan = plan.slice(0, limit) + '\n... truncated: download the plan artifact for the full output';
+            const summary = (plan.match(/^(Plan:.*|No changes\..*)$/m) || ['(see plan)'])[0];
+            const body = [
+              marker,
+              `### Terraform plan: \`${env}\` ${process.env.PLAN_CHANGES === 'true' ? '(changes)' : '(no changes)'}`,
+              `**${summary}**`,
+              `<details><summary>Full plan</summary>\n\n\`\`\`hcl\n${plan}\n\`\`\`\n</details>`,
+              `_Commit ${context.sha.slice(0, 7)}, run [${context.runId}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})_`,
+            ].join('\n\n');
+            const { data: comments } = await github.rest.issues.listComments({ ...context.repo, issue_number: context.issue.number, per_page: 100 });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+            }
+
+  apply-dev:
+    name: apply (dev)
+    needs: plan
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: dev
+    concurrency:
+      group: terraform-apply-dev
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: envs/dev
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          role-session-name: gh-apply-dev-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tfplan-dev-${{ github.sha }}
+          path: envs/dev
+
+      - name: init
+        run: terraform init -input=false
+
+      # Applying a saved plan executes exactly what was reviewed. If state changed since the plan
+      # was made, Terraform refuses ("Saved plan is stale") instead of doing something else.
+      - name: apply saved plan
+        run: terraform apply -input=false -lock-timeout=10m tfplan
+
+      - name: smoke test
+        run: |
+          url="$(terraform output -raw url)"
+          for i in $(seq 1 30); do
+            if curl -fsS -o /dev/null --max-time 5 "$url/"; then echo "healthy: $url"; exit 0; fi
+            sleep 10
+          done
+          echo "::error::$url did not become healthy"; exit 1
+
+  apply-prod:
+    name: apply (prod)
+    needs: [plan, apply-dev]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    # Required reviewers + "main only" deployment branch rule are configured on this Environment.
+    # The prod apply role trusts only tokens issued to jobs running in it.
+    environment: prod
+    concurrency:
+      group: terraform-apply-prod
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: envs/prod
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          role-session-name: gh-apply-prod-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tfplan-prod-${{ github.sha }}
+          path: envs/prod
+
+      - name: init
+        run: terraform init -input=false
+
+      - name: apply saved plan
+        run: terraform apply -input=false -lock-timeout=10m tfplan
+
+      - name: smoke test
+        run: |
+          url="$(terraform output -raw url)"
+          for i in $(seq 1 30); do
+            if curl -fsS -o /dev/null --max-time 5 "$url/"; then echo "healthy: $url"; exit 0; fi
+            sleep 10
+          done
+          echo "::error::$url did not become healthy"; exit 1
+
+  drift:
+    name: drift (${{ matrix.env }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [dev, prod]
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    defaults:
+      run:
+        working-directory: envs/${{ matrix.env }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          role-session-name: gh-drift-${{ matrix.env }}-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: init
+        run: terraform init -input=false
+
+      - name: detect drift
+        id: drift
+        run: |
+          set +e
+          terraform plan -input=false -lock-timeout=5m -detailed-exitcode -no-color > drift.txt
+          code=$?
+          set -e
+          [ "$code" -eq 1 ] && { cat drift.txt; exit 1; }
+          echo "drifted=$([ "$code" -eq 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: open or update drift issue
+        if: steps.drift.outputs.drifted == 'true'
+        uses: actions/github-script@v7
+        env:
+          DRIFT_ENV: ${{ matrix.env }}
+        with:
+          script: |
+            const fs = require('fs');
+            const env = process.env.DRIFT_ENV;
+            const title = `Drift detected: ${env}`;
+            const plan = fs.readFileSync(`envs/${env}/drift.txt`, 'utf8').slice(-60000);
+            const body = `Scheduled plan found differences between \`envs/${env}\` and AWS.\n\nEither revert the manual change or codify it in a PR.\n\n<details><summary>Plan</summary>\n\n\`\`\`\n${plan}\n\`\`\`\n</details>\n\nRun: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const { data: open } = await github.rest.issues.listForRepo({ ...context.repo, state: 'open', labels: 'drift' });
+            const existing = open.find(i => i.title === title);
+            if (existing) {
+              await github.rest.issues.update({ ...context.repo, issue_number: existing.number, body });
+            } else {
+              await github.rest.issues.create({ ...context.repo, title, body, labels: ['drift'] });
+            }
+
+      - name: fail the run on drift
+        if: steps.drift.outputs.drifted == 'true'
+        run: exit 1

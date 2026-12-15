@@ -1,0 +1,3 @@
+# 2026-12-10T08:26:23Z  python -m tfpolicy.fmtcheck (approximation of terraform fmt -check)
+41 files checked, 0 need formatting
+exit=0

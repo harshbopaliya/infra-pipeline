@@ -1,0 +1,30 @@
+# 2026-12-10T08:26:22Z  python -m tfpolicy examples/insecure   (expect: every rule fires, exit 1)
+NET001  examples/insecure/main.tf  aws_security_group.web: inline ingress 22-22 open to the internet
+NET001  examples/insecure/main.tf  aws_security_group_rule.all_ipv6: ingress 0-65535 open to the internet
+NET001  examples/insecure/main.tf  aws_vpc_security_group_ingress_rule.db_open: ingress 5432-5432 open to the internet
+RDS001  examples/insecure/main.tf  aws_db_instance.db: publicly_accessible = True (must be absent or literal false)
+RDS002  examples/insecure/main.tf  aws_db_instance.db: password is a literal string
+ENC001  examples/insecure/main.tf  aws_s3_bucket.data: no aws_s3_bucket_server_side_encryption_configuration for this bucket
+ENC001  examples/insecure/main.tf  aws_s3_bucket.half: no aws_s3_bucket_server_side_encryption_configuration for this bucket
+ENC002  examples/insecure/main.tf  aws_db_instance.db: storage_encrypted must be literal true
+ENC003  examples/insecure/main.tf  aws_ebs_volume.disk: encrypted must be literal true
+ENC003  examples/insecure/main.tf  aws_launch_template.lt: block device /dev/xvda not encrypted
+IAM001  examples/insecure/main.tf  data.aws_iam_policy_document.admin: Allow "*" on "*" (full admin)
+IAM001  examples/insecure/main.tf  aws_iam_user_policy.heredoc: policy: Allow ['iam:*'] (privilege escalation)
+IAM002  examples/insecure/main.tf  aws_iam_role_policy.inline_json: policy is an expression (jsonencode({Version = "2012-10-17", Stat...) that cannot be verified; use aws_iam_policy_document
+IAM003  examples/insecure/main.tf  aws_iam_role_policy_attachment.admin: attaches arn:aws:iam::aws:policy/AdministratorAccess
+TAG001  examples/insecure/main.tf  provider.aws: default_tags missing ['Environment', 'ManagedBy', 'Owner', 'Project']
+TAG002  examples/insecure/main.tf  aws_security_group.web: no tags
+VER001  examples/insecure/main.tf  terraform: no required_version
+VER002  examples/insecure/main.tf  terraform: provider 'aws' version '>= 4.0' has no upper bound
+S3001  examples/insecure/main.tf  aws_s3_bucket.data: no aws_s3_bucket_public_access_block with all four flags true
+S3001  examples/insecure/main.tf  aws_s3_bucket.half: no aws_s3_bucket_public_access_block with all four flags true
+S3002  examples/insecure/main.tf  aws_s3_bucket.data: no aws_s3_bucket_versioning with status Enabled
+S3002  examples/insecure/main.tf  aws_s3_bucket.half: no aws_s3_bucket_versioning with status Enabled
+STATE001  examples/insecure/main.tf  terraform: backend s3 without encrypt = true
+STATE001  examples/insecure/main.tf  terraform: backend s3 without locking (use_lockfile = true)
+CRED001  examples/insecure/main.tf  provider.aws: provider sets access_key
+CRED001  examples/insecure/main.tf  provider.aws: provider sets secret_key
+
+1 modules, 17 rules, 26 findings (CRED001=2, ENC001=2, ENC002=1, ENC003=2, IAM001=2, IAM002=1, IAM003=1, NET001=3, RDS001=1, RDS002=1, S3001=2, S3002=2, STATE001=2, TAG001=1, TAG002=1, VER001=1, VER002=1)
+exit=1

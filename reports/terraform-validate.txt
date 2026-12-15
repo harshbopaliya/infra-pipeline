@@ -1,0 +1,3 @@
+# 2026-12-10T08:26:24Z  terraform validate
+SKIPPED: terraform binary not available on this machine (Docker not running either).
+CI runs it: .github/workflows/terraform.yml job 'static'.
