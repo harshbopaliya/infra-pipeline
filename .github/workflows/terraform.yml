@@ -69,6 +69,10 @@ jobs:
           tflint_version: ${{ env.TFLINT_VERSION }}
 
       - name: tflint
+        env:
+          # tflint --init downloads the AWS ruleset from the GitHub API; unauthenticated calls
+          # from shared runners hit the rate limit (403), so use the workflow's own token.
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tflint --init --config "$GITHUB_WORKSPACE/.tflint.hcl"
