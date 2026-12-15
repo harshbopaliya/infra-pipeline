@@ -8,6 +8,9 @@ name: terraform
 #   vars.AWS_PLAN_ROLE_ARN   repository variable, read-only role (PRs, main, schedule)
 #   vars.AWS_APPLY_ROLE_ARN  set separately on the GitHub Environments "dev" and "prod"; each
 #                            role only trusts tokens whose subject is that environment
+# Until AWS_PLAN_ROLE_ARN is set, only the static job runs: plan, apply and drift are skipped
+# (apply needs plan), so a fork or a repo without an AWS account gets green static checks
+# instead of failing AWS jobs.
 
 on:
   pull_request:
@@ -93,7 +96,7 @@ jobs:
   plan:
     name: plan (${{ matrix.env }})
     needs: static
-    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    if: (github.event_name == 'pull_request' || github.event_name == 'push') && vars.AWS_PLAN_ROLE_ARN != ''
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -284,7 +287,7 @@ jobs:
 
   drift:
     name: drift (${{ matrix.env }})
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && vars.AWS_PLAN_ROLE_ARN != ''
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false

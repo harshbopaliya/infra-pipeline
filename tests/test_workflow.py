@@ -115,3 +115,13 @@ def test_every_action_is_version_pinned():
     assert uses
     for u in uses:
         assert re.search(r"@(v\d+(\.\d+)*|[0-9a-f]{40})$", u), u
+
+
+def test_aws_jobs_skip_until_an_aws_role_is_configured():
+    # Without AWS (a fork, or this repo before bootstrap/ is applied) only the static job runs;
+    # apply-dev and apply-prod need plan, so they are skipped with it.
+    for name in ("plan", "drift"):
+        assert "vars.AWS_PLAN_ROLE_ARN != ''" in JOBS[name]["if"], name
+    assert "vars.AWS_PLAN_ROLE_ARN" not in JOBS["static"]["if"]
+    assert JOBS["apply-dev"]["needs"] == "plan"
+    assert "plan" in JOBS["apply-prod"]["needs"]

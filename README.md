@@ -83,7 +83,7 @@ modules/github-oidc     OIDC provider, read-only plan role, apply role per envir
 envs/dev, envs/prod     identical main.tf; differ only in terraform.tfvars + backend.tf
 examples/insecure       deliberately insecure fixture: every policy rule must fire on it
 tfpolicy/               policy engine: rules.py (17 rules), hcl.py (python-hcl2), fmtcheck.py (approximate fmt checker), __main__.py (CLI)
-tests/                  103 tests: rule unit tests, repo compliance, mutation tests, workflow structure, fmt
+tests/                  104 tests: rule unit tests, repo compliance, mutation tests, workflow structure, fmt
 .github/                workflows/terraform.yml, CODEOWNERS, PR template, dependabot
 .tflint.hcl             tflint config (Terraform plugin, local module calls)
 docs/                   architecture · state & locking · delivery & rollback · cost
@@ -109,13 +109,15 @@ pip install -e ".[dev]"
 3. In GitHub, create the repository variable `AWS_PLAN_ROLE_ARN`. Create Environments `dev` and
    `prod`, each with its own `AWS_APPLY_ROLE_ARN`; give `prod` required reviewers and a `main`-only
    branch rule. Then protect `main` (see
-   [`docs/delivery-and-rollback.md`](docs/delivery-and-rollback.md)).
+   [`docs/delivery-and-rollback.md`](docs/delivery-and-rollback.md)). Until `AWS_PLAN_ROLE_ARN`
+   exists, the workflow runs only the static checks; plan, apply and drift are skipped instead of
+   failing.
 4. Commit `.terraform.lock.hcl` from a first `terraform init` in each root.
 
 ## Testing
 
 ```bash
-pytest                                   # 103 tests, no credentials
+pytest                                   # 104 tests, no credentials
 python -m tfpolicy                       # bootstrap/ modules/ envs/ → 0 findings
 python -m tfpolicy examples/insecure     # 26 findings, exit 1
 python -m tfpolicy.fmtcheck bootstrap modules envs
@@ -136,7 +138,7 @@ All of these ran locally on Windows 11 with Python 3.12. Commands are in
 
 | Validation | Result |
 |---|---|
-| `pytest` | **103 passed** ([`reports/pytest.txt`](reports/pytest.txt)) |
+| `pytest` | **104 passed** ([`reports/pytest.txt`](reports/pytest.txt)) |
 | `python -m tfpolicy bootstrap modules envs` | 8 modules, 17 rules, **0 findings**, exit 0 |
 | `python -m tfpolicy examples/insecure` | **26 findings; all 17 rules fire**, exit 1 |
 | Mutation tests: one-line breakages of the *real* code | **19 / 19 caught** by the expected rule |
